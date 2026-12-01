@@ -116,7 +116,7 @@ install_dns_dependencies() {
 # ==================================================
 
 AWG_INTERFACE="awg0"
-AWG_CONFIG="/etc/amnezia/awg0.conf"
+AWG_CONFIG="/etc/amnezia/amneziawg/awg0.conf"
 AWG_SETTINGS="$DATA_DIR/awg/server.env"
 
 detect_wan_interface() {
@@ -353,8 +353,8 @@ generate_awg_server_keys() {
 generate_awg_server_config() {
     log "Создаём конфигурацию AWG..."
 
-    mkdir -p /etc/amnezia
-    chmod 700 /etc/amnezia
+    mkdir -p "$(dirname "$AWG_CONFIG")"
+    chmod 700 "$(dirname "$AWG_CONFIG")"
 
     local private_key
     private_key="$(cat "$DATA_DIR/awg/server_private.key")"
