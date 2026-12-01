@@ -63,7 +63,7 @@ init_directories() {
 # ==================================================
 
 install_awg_dependencies() {
-    log "Проверка зависимостей AWG..."
+    log "Установка зависимостей AWG..."
 
     export DEBIAN_FRONTEND=noninteractive
 
@@ -74,6 +74,9 @@ install_awg_dependencies() {
         python3-launchpadlib \
         gnupg2 \
         ca-certificates \
+        iproute2 \
+        iptables \
+        python3 \
         linux-headers-"$(uname -r)" \
         linux-headers-generic
 
@@ -107,87 +110,377 @@ install_dns_dependencies() {
     log "Зависимости DNS установлены."
 }
 
+
+# ==================================================
+# AWG SETTINGS
+# ==================================================
+
+AWG_INTERFACE="awg0"
+AWG_CONFIG="/etc/amnezia/awg0.conf"
+AWG_SETTINGS="$DATA_DIR/awg/server.env"
+
+detect_wan_interface() {
+    local iface
+
+    iface="$(
+        ip -4 route get 1.1.1.1 2>/dev/null |
+        awk '{for(i=1;i<=NF;i++) if($i=="dev") {print $(i+1); exit}}'
+    )"
+
+    if [[ -z "$iface" ]]; then
+        iface="$(
+            ip -4 route show default |
+            awk 'NR==1 {print $5}'
+        )"
+    fi
+
+    echo "$iface"
+}
+
+valid_ipv4_cidr() {
+    python3 - "$1" <<'PY'
+import ipaddress
+import sys
+
+try:
+    ipaddress.IPv4Network(sys.argv[1], strict=True)
+except ValueError:
+    sys.exit(1)
+PY
+}
+
+valid_awg_address() {
+    python3 - "$1" "$2" <<'PY'
+import ipaddress
+import sys
+
+try:
+    address = ipaddress.IPv4Interface(sys.argv[1])
+    network = ipaddress.IPv4Network(sys.argv[2], strict=True)
+
+    if address.network != network:
+        sys.exit(1)
+
+    if address.ip in (network.network_address, network.broadcast_address):
+        sys.exit(1)
+
+except ValueError:
+    sys.exit(1)
+PY
+}
+
+save_awg_settings() {
+    umask 077
+
+    cat > "$AWG_SETTINGS" <<EOF
+AWG_WAN_IF=$(printf '%q' "$AWG_WAN_IF")
+AWG_PORT=$(printf '%q' "$AWG_PORT")
+AWG_SUBNET=$(printf '%q' "$AWG_SUBNET")
+AWG_SERVER_ADDRESS=$(printf '%q' "$AWG_SERVER_ADDRESS")
+EOF
+
+    chmod 600 "$AWG_SETTINGS"
+}
+
+configure_awg_settings() {
+    local detected
+    local answer
+
+    log "Настройка параметров AWG..."
+
+    # Если настройки уже существуют, загружаем их
+    if [[ -f "$AWG_SETTINGS" ]]; then
+        source "$AWG_SETTINGS"
+
+        log "Найдены сохранённые настройки AWG."
+
+        return 0
+    fi
+
+    # Не перезаписываем неизвестную существующую конфигурацию
+    [[ ! -f "$AWG_CONFIG" ]] || \
+        die "Найден существующий AWG-конфиг без базы настроек. Отмена."
+
+    # WAN-интерфейс
+    detected="$(detect_wan_interface)"
+
+    [[ -n "$detected" ]] || \
+        die "Не удалось автоматически определить внешний интерфейс."
+
+    echo
+    log "Обнаружен внешний интерфейс: $detected"
+
+    read -r -p "Использовать его? [Y/n]: " answer
+
+    if [[ "$answer" =~ ^[Nn]$ ]]; then
+        while true; do
+            read -r -p "Введите имя внешнего интерфейса: " AWG_WAN_IF
+
+            if [[ "$AWG_WAN_IF" =~ ^[a-zA-Z0-9_.-]+$ ]] &&
+               ip link show dev "$AWG_WAN_IF" &>/dev/null; then
+                break
+            fi
+
+            warn "Такого интерфейса нет."
+        done
+    else
+        AWG_WAN_IF="$detected"
+    fi
+
+    # UDP-порт
+    while true; do
+        read -r -p "UDP-порт [51820]: " AWG_PORT
+        AWG_PORT="${AWG_PORT:-51820}"
+
+        if [[ "$AWG_PORT" =~ ^[0-9]+$ ]] &&
+           (( AWG_PORT >= 1 && AWG_PORT <= 65535 )); then
+            break
+        fi
+
+        warn "Некорректный порт."
+    done
+
+    # VPN-подсеть
+    while true; do
+        read -r -p "VPN-подсеть [10.8.0.0/24]: " AWG_SUBNET
+        AWG_SUBNET="${AWG_SUBNET:-10.8.0.0/24}"
+
+        if valid_ipv4_cidr "$AWG_SUBNET"; then
+            break
+        fi
+
+        warn "Некорректная подсеть IPv4."
+    done
+
+    # Адрес сервера
+    while true; do
+        read -r -p "Адрес сервера [10.8.0.1/24]: " AWG_SERVER_ADDRESS
+        AWG_SERVER_ADDRESS="${AWG_SERVER_ADDRESS:-10.8.0.1/24}"
+
+        if valid_awg_address "$AWG_SERVER_ADDRESS" "$AWG_SUBNET"; then
+            break
+        fi
+
+        warn "Адрес должен находиться внутри выбранной подсети."
+    done
+
+    save_awg_settings
+
+    echo
+    log "Параметры AWG сохранены."
+}
+
+# ==================================================
+# NETWORK CONFIGURATION
+# ==================================================
+
+configure_ip_forwarding() {
+    log "Включаем IPv4 forwarding..."
+
+    cat > /etc/sysctl.d/99-vpn-manager-awg.conf <<EOF
+net.ipv4.ip_forward=1
+EOF
+
+    sysctl --system >/dev/null
+
+    [[ "$(sysctl -n net.ipv4.ip_forward)" == "1" ]] || \
+        die "Не удалось включить IP forwarding."
+
+    log "IPv4 forwarding включён."
+}
+
+configure_awg_firewall() {
+    log "Настраиваем firewall для AWG..."
+
+    local network="$AWG_SUBNET"
+    local wan="$AWG_WAN_IF"
+    local port="$AWG_PORT"
+
+    # Разрешаем входящий UDP-порт, если используется UFW
+    if command -v ufw >/dev/null &&
+       ufw status | grep -q "Status: active"; then
+
+        if ! ufw status | grep -Eq \
+            "^[[:space:]]*${port}/udp([[:space:]]|$)"; then
+            ufw allow "${port}/udp" comment 'VPN Manager AWG'
+        fi
+    fi
+
+    # Правила будут добавляться при запуске awg0
+    # и удаляться при остановке awg0.
+
+    AWG_POST_UP=(
+        "iptables -C FORWARD -i %i -o $wan -s $network -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i %i -o $wan -s $network -j ACCEPT"
+        "iptables -C FORWARD -i $wan -o %i -d $network -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || iptables -I FORWARD 1 -i $wan -o %i -d $network -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+        "iptables -t nat -C POSTROUTING -s $network -o $wan -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s $network -o $wan -j MASQUERADE"
+    )
+
+    AWG_POST_DOWN=(
+        "iptables -D FORWARD -i %i -o $wan -s $network -j ACCEPT 2>/dev/null || true"
+        "iptables -D FORWARD -i $wan -o %i -d $network -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true"
+        "iptables -t nat -D POSTROUTING -s $network -o $wan -j MASQUERADE 2>/dev/null || true"
+    )
+
+    log "Правила firewall подготовлены."
+}
+
+
+# ==================================================
+# SERVER CONFIGURATION
+# ==================================================
+
+generate_awg_server_keys() {
+    local private_key="$DATA_DIR/awg/server_private.key"
+    local public_key="$DATA_DIR/awg/server_public.key"
+
+    mkdir -p "$DATA_DIR/awg"
+    chmod 700 "$DATA_DIR/awg"
+
+    if [[ ! -s "$private_key" ]]; then
+        log "Генерируем ключи сервера..."
+
+        umask 077
+        awg genkey > "$private_key"
+        chmod 600 "$private_key"
+    fi
+
+    awg pubkey < "$private_key" > "$public_key"
+    chmod 600 "$public_key"
+
+    log "Ключи сервера готовы."
+}
+
+generate_awg_server_config() {
+    log "Создаём конфигурацию AWG..."
+
+    mkdir -p /etc/amnezia
+    chmod 700 /etc/amnezia
+
+    local private_key
+    private_key="$(cat "$DATA_DIR/awg/server_private.key")"
+
+    {
+        cat <<EOF
+[Interface]
+Address = $AWG_SERVER_ADDRESS
+ListenPort = $AWG_PORT
+PrivateKey = $private_key
+EOF
+
+        local rule
+
+        for rule in "${AWG_POST_UP[@]}"; do
+            printf 'PostUp = %s\n' "$rule"
+        done
+
+        for rule in "${AWG_POST_DOWN[@]}"; do
+            printf 'PostDown = %s\n' "$rule"
+        done
+
+    } > "$AWG_CONFIG"
+
+    chmod 600 "$AWG_CONFIG"
+
+    log "Конфигурация создана: $AWG_CONFIG"
+}
+
+
 # ==================================================
 # INSTALLATION
 # ==================================================
 
+
 install_awg() {
     log "Начинаем установку AmneziaWG 3.1"
-
-    # Проверяем ОС
-    if [[ ! -f /etc/os-release ]]; then
-        die "Не удалось определить ОС."
-    fi
 
     source /etc/os-release
 
     [[ "$ID" == "ubuntu" ]] || \
-        die "Для текущей версии установщика AWG требуется Ubuntu."
+        die "Поддерживается только Ubuntu."
 
-    # Проверяем архитектуру
-    case "$(dpkg --print-architecture)" in
-        amd64|arm64) ;;
-        *) die "Неподдерживаемая архитектура." ;;
-    esac
+    install_awg_dependencies
 
-    # Проверяем, не установлен ли AWG
-    if modinfo amneziawg &>/dev/null; then
-        warn "Модуль AWG уже установлен."
-    else
-        install_awg_dependencies
+    # Устанавливаем репозиторий, если модуль отсутствует
+    if ! modinfo amneziawg &>/dev/null; then
 
-        # Добавляем официальный репозиторий
-        if ! grep -Rqs "ppa.launchpadcontent.net/amnezia/ppa" \
+        if ! grep -Rqs \
+            "ppa.launchpadcontent.net/amnezia/ppa" \
             /etc/apt/sources.list.d/; then
 
             log "Добавляем официальный Amnezia PPA..."
 
             add-apt-repository -y ppa:amnezia/ppa
-        else
-            log "Amnezia PPA уже добавлен."
         fi
 
         apt-get update
 
-        # Проверяем доступность пакета
         local candidate
-
-        candidate="$(apt-cache policy amneziawg | \
+        candidate="$(apt-cache policy amneziawg |
             awk '/Candidate:/ {print $2}')"
 
         [[ -n "$candidate" && "$candidate" != "(none)" ]] || \
-            die "Пакет amneziawg недоступен в репозитории."
-
-        # Устанавливаем AWG
-        log "Устанавливаем пакет AmneziaWG..."
+            die "Пакет amneziawg недоступен."
 
         apt-get install -y amneziawg
+    else
+        log "Модуль AWG уже установлен."
     fi
 
-    # Загружаем kernel module
-    log "Загружаем модуль AWG..."
+    # Проверяем инструменты
+    command -v awg >/dev/null || \
+        die "Не найден awg."
 
+    command -v awg-quick >/dev/null || \
+        die "Не найден awg-quick."
+
+    # Загружаем модуль
     modprobe amneziawg || \
         die "Не удалось загрузить модуль AWG."
 
-    # Автозагрузка после перезагрузки
     echo "amneziawg" > /etc/modules-load.d/amneziawg.conf
 
-    # Проверяем наличие инструментов
-    command -v awg >/dev/null || \
-        die "Не найден инструмент awg."
+    # Получаем настройки
+    configure_awg_settings
 
-    command -v awg-quick >/dev/null || \
-        die "Не найден инструмент awg-quick."
+    # Настраиваем маршрутизацию
+    configure_ip_forwarding
+    configure_awg_firewall
 
-    # Финальная проверка
-    modinfo amneziawg >/dev/null || \
-        die "Проверка kernel module завершилась ошибкой."
+    # Генерируем ключи
+    generate_awg_server_keys
 
-    log "AmneziaWG успешно установлен!"
-    log "Версия модуля: $(modinfo -F version amneziawg)"
-    log "Интерфейсные инструменты: $(command -v awg)"
+    # Создаём конфигурацию
+    generate_awg_server_config
+
+    # Проверяем наличие systemd unit
+    systemctl cat awg-quick@.service >/dev/null 2>&1 || \
+        die "Не найден systemd unit awg-quick@."
+
+    # Запускаем VPN
+    log "Запускаем AWG..."
+
+    systemctl enable --now awg-quick@awg0 || \
+        die "Не удалось запустить AWG."
+
+    # Проверяем интерфейс
+    ip link show awg0 >/dev/null 2>&1 || \
+        die "Интерфейс awg0 не создан."
+
+    # Проверяем forwarding
+    [[ "$(sysctl -n net.ipv4.ip_forward)" == "1" ]] || \
+        die "IP forwarding отключён."
+
+    log "======================================"
+    log "AmneziaWG успешно настроен!"
+    log "Интерфейс: awg0"
+    log "WAN: $AWG_WAN_IF"
+    log "VPN: $AWG_SUBNET"
+    log "UDP порт: $AWG_PORT"
+    log "Публичный ключ:"
+    cat "$DATA_DIR/awg/server_public.key"
+    log "======================================"
 }
+
 
 install_xray() {
     install_xray_dependencies
