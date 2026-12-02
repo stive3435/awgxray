@@ -359,12 +359,40 @@ generate_awg_server_config() {
     local private_key
     private_key="$(cat "$DATA_DIR/awg/server_private.key")"
 
+    local header_protection_key
+    header_protection_key="$(openssl rand -hex 32)"
+
     {
         cat <<EOF
 [Interface]
 Address = $AWG_SERVER_ADDRESS
 ListenPort = $AWG_PORT
 PrivateKey = $private_key
+
+# AmneziaWG 3.1
+Jc = 9
+Jmin = 62
+Jmax = 176
+S1 = 34
+S2 = 144
+S3 = 26
+S4 = 26
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I2 = <b 0x6d15e477d74415a6c98fec9a817d3a740a928f86b27d8e14af659d17cf0d29906530a2dd><r 16>
+I3 = <t><rc 36><rd 4>
+I4 = <r 85>
+I5 = <t><b 0xdb4fb5d754ebec94497b9a75b5331cc34281c46ebb><r 20>
+I1 = <r 2><b 0x858000010001000000001b><rc 27><b 0x0463646e730669636c6f756403636f6d0000010001c00c00010001000003840004bd408b06>
+HeaderProtectionKey = $header_protection_key
+ContentPaddingAddition = 22-47
+RekeyAfterTime = 116-132
+RekeyTimeout = 5-6
+RejectAfterTime = 190-238
+KeepaliveTimeout = 9-11
+MaxHandshakeAttempts = 17-21
 EOF
 
         local rule
@@ -379,6 +407,9 @@ EOF
 
     } > "$AWG_CONFIG"
 
+    echo "$header_protection_key" > "$DATA_DIR/awg/header_protection.key"
+    chmod 600 "$DATA_DIR/awg/header_protection.key"
+    
     chmod 600 "$AWG_CONFIG"
 
     log "Конфигурация создана: $AWG_CONFIG"
