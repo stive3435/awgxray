@@ -360,7 +360,7 @@ generate_awg_server_config() {
     private_key="$(cat "$DATA_DIR/awg/server_private.key")"
 
     local header_protection_key
-    header_protection_key="$(openssl rand -hex 32)"
+    header_protection_key="$(awg genkey)"
 
     {
         cat <<EOF
