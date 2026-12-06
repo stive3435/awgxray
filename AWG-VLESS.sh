@@ -39,12 +39,16 @@ check_root() {
 }
 
 check_os() {
+    local os_id
+
     [[ -f /etc/os-release ]] || die "Не удалось определить ОС."
 
-    source /etc/os-release
+    os_id="$(
+        . /etc/os-release
+        printf '%s' "$ID"
+    )"
 
-    [[ "$ID" == "ubuntu" || "$ID" == "debian" ]] \
-        || die "Поддерживаются только Ubuntu и Debian."
+    [[ "$os_id" == "ubuntu" ]] || die "Поддерживается только Ubuntu."
 }
 
 init_directories() {
@@ -166,6 +170,47 @@ try:
 
 except ValueError:
     sys.exit(1)
+PY
+}
+
+check_awg_port_conflict() {
+    # Собственный работающий интерфейс уже занимает этот порт штатно.
+    if ip link show "$AWG_INTERFACE" >/dev/null 2>&1; then
+        log "Интерфейс $AWG_INTERFACE уже существует: проверка занятого UDP-порта пропущена."
+        return 0
+    fi
+
+    if ss -H -u -l -n "sport = :$AWG_PORT" 2>/dev/null | grep -q .; then
+        die "UDP-порт $AWG_PORT уже занят другим процессом. Выберите другой порт."
+    fi
+}
+
+check_awg_subnet_conflict() {
+    # Не проверяем уже работающий интерфейс: его маршрут — собственный маршрут AWG.
+    if ip link show "$AWG_INTERFACE" >/dev/null 2>&1; then
+        log "Интерфейс $AWG_INTERFACE уже существует: проверка конфликта подсети пропущена."
+        return 0
+    fi
+
+    python3 - "$AWG_SUBNET" <<'PY'
+import ipaddress
+import subprocess
+import sys
+
+requested = ipaddress.IPv4Network(sys.argv[1], strict=True)
+output = subprocess.check_output(
+    ["ip", "-o", "-4", "addr", "show"], text=True
+)
+
+for line in output.splitlines():
+    fields = line.split()
+    if "inet" not in fields:
+        continue
+    address = fields[fields.index("inet") + 1]
+    existing = ipaddress.IPv4Interface(address).network
+    if requested.overlaps(existing):
+        print(f"Конфликт подсети {requested} с адресом {address}", file=sys.stderr)
+        sys.exit(1)
 PY
 }
 
@@ -359,8 +404,18 @@ generate_awg_server_config() {
     local private_key
     private_key="$(cat "$DATA_DIR/awg/server_private.key")"
 
+    local header_protection_key_file="$DATA_DIR/awg/header_protection.key"
     local header_protection_key
-    header_protection_key="$(awg genkey)"
+
+    # Этот ключ должен быть сгенерирован именно awg genkey и не должен меняться
+    # при повторном запуске: он нужен уже выданным клиентам.
+    if [[ ! -s "$header_protection_key_file" ]]; then
+        umask 077
+        awg genkey > "$header_protection_key_file"
+        chmod 600 "$header_protection_key_file"
+    fi
+
+    header_protection_key="$(<"$header_protection_key_file")"
 
     {
         cat <<EOF
@@ -407,12 +462,52 @@ EOF
 
     } > "$AWG_CONFIG"
 
-    echo "$header_protection_key" > "$DATA_DIR/awg/header_protection.key"
-    chmod 600 "$DATA_DIR/awg/header_protection.key"
-    
     chmod 600 "$AWG_CONFIG"
 
     log "Конфигурация создана: $AWG_CONFIG"
+}
+
+backup_awg_state() {
+    local target="${1:-$PWD/awg-state-$(date +%Y%m%d-%H%M%S).tar.gz}"
+
+    [[ -f "$AWG_SETTINGS" ]] || die "Нет сохранённых настроек AWG: нечего архивировать."
+    [[ -s "$DATA_DIR/awg/server_private.key" ]] || die "Нет приватного ключа AWG: нечего архивировать."
+    [[ -s "$DATA_DIR/awg/header_protection.key" ]] || die "Нет HeaderProtectionKey: нечего архивировать."
+    [[ ! -e "$target" ]] || die "Файл резервной копии уже существует: $target"
+
+    umask 077
+    tar -C "$DATA_DIR" -czf "$target" awg
+    chmod 600 "$target"
+
+    log "Состояние AWG сохранено: $target"
+    warn "Архив содержит приватные ключи. Храните его вне общего доступа."
+}
+
+restore_awg_state() {
+    local archive="$1"
+    local entry
+
+    [[ -n "$archive" && -f "$archive" ]] || \
+        die "Укажите существующий архив: install awg --restore /путь/к/awg-state.tar.gz"
+
+    while IFS= read -r entry; do
+        [[ "$entry" =~ ^awg/$ || "$entry" =~ ^awg/clients/$ || \
+           "$entry" =~ ^awg/[^/]+$ || "$entry" =~ ^awg/clients/[^/]+$ ]] || \
+            die "Архив содержит недопустимый путь: $entry"
+    done < <(tar -tzf "$archive")
+
+    for entry in awg/server.env awg/server_private.key awg/header_protection.key; do
+        tar -tzf "$archive" | grep -Fxq "$entry" || \
+            die "В архиве отсутствует обязательный файл: $entry"
+    done
+
+    tar -xzf "$archive" -C "$DATA_DIR" --no-same-owner --no-same-permissions
+    chmod 700 "$DATA_DIR/awg" "$DATA_DIR/awg/clients" 2>/dev/null || true
+    chmod 600 "$DATA_DIR/awg/server.env" \
+        "$DATA_DIR/awg/server_private.key" \
+        "$DATA_DIR/awg/header_protection.key"
+
+    log "Состояние AWG восстановлено из: $archive"
 }
 
 
@@ -422,11 +517,16 @@ EOF
 
 
 install_awg() {
+    local os_id
+
     log "Начинаем установку AmneziaWG 3.1"
 
-    source /etc/os-release
+    os_id="$(
+        . /etc/os-release
+        printf '%s' "$ID"
+    )"
 
-    [[ "$ID" == "ubuntu" ]] || \
+    [[ "$os_id" == "ubuntu" ]] || \
         die "Поддерживается только Ubuntu."
 
     install_awg_dependencies
@@ -473,6 +573,10 @@ install_awg() {
     # Получаем настройки
     configure_awg_settings
 
+    # До изменения сети проверяем, что выбранные значения не пересекаются с уже занятыми.
+    check_awg_port_conflict
+    check_awg_subnet_conflict
+
     # Настраиваем маршрутизацию
     configure_ip_forwarding
     configure_awg_firewall
@@ -490,7 +594,12 @@ install_awg() {
     # Запускаем VPN
     log "Запускаем AWG..."
 
-    systemctl enable --now awg-quick@awg0 || \
+    systemctl enable awg-quick@awg0 || \
+        die "Не удалось включить AWG в автозапуск."
+
+    # restart нужен и при повторном запуске: enable --now не перечитывает
+    # изменённый конфиг, если unit уже имеет состояние active.
+    systemctl restart awg-quick@awg0 || \
         die "Не удалось запустить AWG."
 
     # Проверяем интерфейс
@@ -553,15 +662,26 @@ install_all() {
 main() {
     check_root
     check_os
-    init_directories
 
     local command="${1:-help}"
     local component="${2:-}"
+    local option="${3:-}"
+    local option_value="${4:-}"
+
+    # help обязан быть полностью read-only: не создавать серверные каталоги.
+    [[ "$command" == "help" ]] || init_directories
 
     case "$command" in
         install)
             case "$component" in
-                awg)  install_awg ;;
+                awg)
+                    if [[ "$option" == "--restore" ]]; then
+                        restore_awg_state "$option_value"
+                    elif [[ -n "$option" ]]; then
+                        die "Использование: install awg [--restore /путь/к/awg-state.tar.gz]"
+                    fi
+                    install_awg
+                    ;;
                 xray) install_xray ;;
                 dns)  install_dns ;;
                 all)  install_all ;;
@@ -569,14 +689,22 @@ main() {
             esac
             ;;
 
+        backup)
+            case "$component" in
+                awg) backup_awg_state "$option" ;;
+                *)   die "Использование: backup awg [путь/к/файлу.tar.gz]" ;;
+            esac
+            ;;
+
         help)
             echo "VPN Manager v$VERSION"
             echo
             echo "Команды:"
-            echo "  install awg"
+            echo "  install awg [--restore /путь/к/awg-state.tar.gz]"
             echo "  install xray"
             echo "  install dns"
             echo "  install all"
+            echo "  backup awg [путь/к/файлу.tar.gz]"
             ;;
 
         *)
