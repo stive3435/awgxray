@@ -7,10 +7,13 @@ set -Eeuo pipefail
 # AmneziaWG 3.1 + Xray VLESS XHTTP TLS + DNS
 # ==================================================
 
-VERSION="0.1.0"
+VERSION="0.3.0"
 BASE_DIR="/opt/vpn-manager"
 DATA_DIR="$BASE_DIR/data"
 BACKUP_DIR="$DATA_DIR/backups"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DNS_LIST_SOURCE="$SCRIPT_DIR/blocked-domains.conf"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -48,7 +51,8 @@ check_os() {
         printf '%s' "$ID"
     )"
 
-    [[ "$os_id" == "ubuntu" ]] || die "Поддерживается только Ubuntu."
+    [[ "$os_id" == "ubuntu" || "$os_id" == "debian" ]] \
+        || die "Поддерживаются только Ubuntu и Debian."
 }
 
 init_directories() {
@@ -81,8 +85,9 @@ install_awg_dependencies() {
         iproute2 \
         iptables \
         python3 \
+        qrencode \
         linux-headers-"$(uname -r)" \
-        linux-headers-generic
+        linux-headers-generic 
 
     log "Зависимости AWG установлены."
 }
@@ -107,13 +112,16 @@ install_dns_dependencies() {
 
     apt-get update
 
-    apt-get install -y \
-        dnsmasq \
-        curl
+    # На Ubuntu сервис dnsmasq может не подняться из-за systemd-resolved.
+    # Это не ошибка установки: конфигурацию и запуск настраиваем ниже.
+    apt-get install -y dnsmasq || \
+        warn "Пакет dnsmasq сообщил об ошибке запуска, продолжаем настройку."
+
+    command -v dnsmasq >/dev/null || \
+        die "Не удалось установить dnsmasq."
 
     log "Зависимости DNS установлены."
 }
-
 
 # ==================================================
 # AWG SETTINGS
@@ -122,6 +130,8 @@ install_dns_dependencies() {
 AWG_INTERFACE="awg0"
 AWG_CONFIG="/etc/amnezia/amneziawg/awg0.conf"
 AWG_SETTINGS="$DATA_DIR/awg/server.env"
+AWG_CLIENTS_DIR="$DATA_DIR/awg/clients"
+AWG_ENDPOINT_FILE="$DATA_DIR/awg/endpoint"
 
 detect_wan_interface() {
     local iface
@@ -170,47 +180,6 @@ try:
 
 except ValueError:
     sys.exit(1)
-PY
-}
-
-check_awg_port_conflict() {
-    # Собственный работающий интерфейс уже занимает этот порт штатно.
-    if ip link show "$AWG_INTERFACE" >/dev/null 2>&1; then
-        log "Интерфейс $AWG_INTERFACE уже существует: проверка занятого UDP-порта пропущена."
-        return 0
-    fi
-
-    if ss -H -u -l -n "sport = :$AWG_PORT" 2>/dev/null | grep -q .; then
-        die "UDP-порт $AWG_PORT уже занят другим процессом. Выберите другой порт."
-    fi
-}
-
-check_awg_subnet_conflict() {
-    # Не проверяем уже работающий интерфейс: его маршрут — собственный маршрут AWG.
-    if ip link show "$AWG_INTERFACE" >/dev/null 2>&1; then
-        log "Интерфейс $AWG_INTERFACE уже существует: проверка конфликта подсети пропущена."
-        return 0
-    fi
-
-    python3 - "$AWG_SUBNET" <<'PY'
-import ipaddress
-import subprocess
-import sys
-
-requested = ipaddress.IPv4Network(sys.argv[1], strict=True)
-output = subprocess.check_output(
-    ["ip", "-o", "-4", "addr", "show"], text=True
-)
-
-for line in output.splitlines():
-    fields = line.split()
-    if "inet" not in fields:
-        continue
-    address = fields[fields.index("inet") + 1]
-    existing = ipaddress.IPv4Interface(address).network
-    if requested.overlaps(existing):
-        print(f"Конфликт подсети {requested} с адресом {address}", file=sys.stderr)
-        sys.exit(1)
 PY
 }
 
@@ -369,6 +338,209 @@ configure_awg_firewall() {
     log "Правила firewall подготовлены."
 }
 
+# ==================================================
+# DNS FILTER SETTINGS
+# ==================================================
+
+DNSMASQ_MAIN_CONFIG="/etc/dnsmasq.d/vpn-manager.conf"
+DNSMASQ_BLOCKLIST_CONFIG="/etc/dnsmasq.d/vpn-manager-blocklist.conf"
+DNS_DOMAINS_FILE="$DATA_DIR/dns/domains.list"
+DNS_REDIRECT_HELPER="/usr/local/sbin/vpn-manager-dns-redirect"
+DNS_REDIRECT_UNIT="/etc/systemd/system/vpn-manager-dns-redirect.service"
+
+load_awg_runtime_settings() {
+    if [[ -f "$AWG_SETTINGS" ]]; then
+        source "$AWG_SETTINGS"
+    else
+        AWG_SUBNET="10.8.0.0/24"
+        AWG_SERVER_ADDRESS="10.8.0.1/24"
+        AWG_PORT="51820"
+
+        warn "Настройки AWG не найдены, используем значения по умолчанию."
+    fi
+}
+
+import_domain_list() {
+    local source="${1:-$DNS_LIST_SOURCE}"
+
+    [[ -f "$source" ]] || \
+        die "Не найден список доменов: $source"
+
+    log "Загружаем список доменов из $source"
+
+    mkdir -p "$DATA_DIR/dns"
+    chmod 700 "$DATA_DIR/dns"
+
+    # Поддерживаем формат dnsmasq (address=/домен/#, server=/домен/...)
+    # и обычный список по одному домену в строке.
+    awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+
+        /^[[:space:]]*address=\// {
+            line = $0
+            sub(/^[[:space:]]*address=\//, "", line)
+            sub(/\/.*$/, "", line)
+            print tolower(line)
+            next
+        }
+
+        /^[[:space:]]*server=\// {
+            line = $0
+            sub(/^[[:space:]]*server=\//, "", line)
+            sub(/\/.*$/, "", line)
+            print tolower(line)
+            next
+        }
+
+        { print tolower($1) }
+    ' "$source" |
+        tr -d '\r' |
+        grep -E '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$' |
+        awk '!seen[$0]++' > "$DNS_DOMAINS_FILE"
+
+    local count
+    count="$(wc -l < "$DNS_DOMAINS_FILE" | tr -d '[:space:]')"
+
+    [[ "$count" -gt 0 ]] || \
+        die "В списке не найдено ни одного корректного домена."
+
+    chmod 600 "$DNS_DOMAINS_FILE"
+
+    log "Доменов загружено: $count"
+}
+
+generate_dns_blocklist() {
+    local domain
+
+    log "Генерируем блоклист dnsmasq..."
+
+    {
+        printf '# Сгенерировано VPN Manager. Не редактировать вручную.\n'
+
+        while IFS= read -r domain; do
+            [[ -n "$domain" ]] || continue
+            printf 'address=/%s/#\n' "$domain"
+        done < "$DNS_DOMAINS_FILE"
+    } > "$DNSMASQ_BLOCKLIST_CONFIG"
+
+    chmod 644 "$DNSMASQ_BLOCKLIST_CONFIG"
+
+    log "Блоклист создан: $DNSMASQ_BLOCKLIST_CONFIG"
+}
+
+configure_dnsmasq() {
+    log "Настраиваем dnsmasq..."
+
+    mkdir -p /etc/dnsmasq.d
+
+    cat > "$DNSMASQ_MAIN_CONFIG" <<'EOF'
+# VPN Manager DNS filter
+# Слушаем только VPN-интерфейс; сервер пользуется своим DNS напрямую.
+interface=awg0
+bind-dynamic
+
+domain-needed
+bogus-priv
+cache-size=1000
+EOF
+
+    chmod 644 "$DNSMASQ_MAIN_CONFIG"
+
+    dnsmasq --test || \
+        die "Проверка конфигурации dnsmasq не прошла."
+
+    systemctl enable dnsmasq >/dev/null 2>&1 || true
+    systemctl restart dnsmasq || \
+        die "Не удалось запустить dnsmasq."
+
+    systemctl is-active --quiet dnsmasq || \
+        die "Служба dnsmasq не запущена."
+
+    log "dnsmasq запущен."
+}
+
+configure_dns_redirect() {
+    local network="$AWG_SUBNET"
+    local server_ip="${AWG_SERVER_ADDRESS%%/*}"
+
+    # Заставляем клиентов AWG использовать DNS сервера,
+    # иначе блокировка по доменам обходится сменой DNS в один клик.
+    log "Настраиваем перенаправление DNS-запросов клиентов AWG..."
+
+    install -d -m 755 /usr/local/sbin
+
+    cat > "$DNS_REDIRECT_HELPER" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+NETWORK="$network"
+DNS_SERVER="$server_ip"
+
+add_rule() {
+    local table="\$1"
+    local chain="\$2"
+    shift 2
+
+    iptables -t "\$table" -C "\$chain" "\$@" 2>/dev/null ||
+        iptables -t "\$table" -I "\$chain" 1 "\$@"
+}
+
+del_rule() {
+    local table="\$1"
+    local chain="\$2"
+    shift 2
+
+    iptables -t "\$table" -D "\$chain" "\$@" 2>/dev/null || true
+}
+
+case "\${1:-}" in
+    up)
+        add_rule nat PREROUTING -s "\$NETWORK" -p udp --dport 53 \
+            -j DNAT --to-destination "\$DNS_SERVER:53"
+        add_rule nat PREROUTING -s "\$NETWORK" -p tcp --dport 53 \
+            -j DNAT --to-destination "\$DNS_SERVER:53"
+        ;;
+    down)
+        del_rule nat PREROUTING -s "\$NETWORK" -p udp --dport 53 \
+            -j DNAT --to-destination "\$DNS_SERVER:53"
+        del_rule nat PREROUTING -s "\$NETWORK" -p tcp --dport 53 \
+            -j DNAT --to-destination "\$DNS_SERVER:53"
+        ;;
+    *)
+        echo "Использование: \$0 {up|down}" >&2
+        exit 2
+        ;;
+esac
+EOF
+
+    chmod 700 "$DNS_REDIRECT_HELPER"
+
+    cat > "$DNS_REDIRECT_UNIT" <<EOF
+[Unit]
+Description=VPN Manager DNS redirect for AWG clients
+After=network-online.target awg-quick@awg0.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$DNS_REDIRECT_HELPER up
+ExecStop=$DNS_REDIRECT_HELPER down
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    chmod 644 "$DNS_REDIRECT_UNIT"
+
+    systemctl daemon-reload
+    systemctl enable vpn-manager-dns-redirect.service >/dev/null 2>&1 || true
+    systemctl restart vpn-manager-dns-redirect.service || \
+        die "Не удалось применить перенаправление DNS."
+
+    log "DNS-запросы клиентов AWG перенаправлены на $server_ip:53."
+}
 
 # ==================================================
 # SERVER CONFIGURATION
@@ -377,6 +549,7 @@ configure_awg_firewall() {
 generate_awg_server_keys() {
     local private_key="$DATA_DIR/awg/server_private.key"
     local public_key="$DATA_DIR/awg/server_public.key"
+    local header_protection_key="$DATA_DIR/awg/header_protection.key"
 
     mkdir -p "$DATA_DIR/awg"
     chmod 700 "$DATA_DIR/awg"
@@ -389,10 +562,50 @@ generate_awg_server_keys() {
         chmod 600 "$private_key"
     fi
 
+    if [[ ! -s "$header_protection_key" ]]; then
+
+        umask 077
+        awg genkey > "$header_protection_key"
+        chmod 600 "$header_protection_key"
+    fi
+
     awg pubkey < "$private_key" > "$public_key"
     chmod 600 "$public_key"
 
     log "Ключи сервера готовы."
+}
+
+emit_awg_obfuscation() {
+    local header_protection_key="$1"
+
+    cat <<EOF
+# AmneziaWG 3.1
+Jc = 9
+Jmin = 62
+Jmax = 176
+S1 = 34
+S2 = 34
+S3 = 34
+S4 = 34
+H1 = 1
+H2 = 2
+H3 = 3
+H4 = 4
+I2 = <b 0x6d15e477d74415a6c98fec9a817d3a740a928f86b27d8e14af659d17cf0d29906530a2dd><r 16>
+I3 = <t><rc 36><rd 4>
+I4 = <r 85>
+I5 = <t><b 0xdb4fb5d754ebec94497b9a75b5331cc34281c46ebb><r 20>
+I1 = <r 2><b 0x858000010001000000001b><rc 27><b 0x0463646e730669636c6f756403636f6d0000010001c00c00010001000003840004bd408b06>
+RandomTrailers = on
+DisableCookies = on
+HeaderProtectionKey = $header_protection_key
+ContentPaddingAddition = 22-47
+RekeyAfterTime = 116-132
+RekeyTimeout = 5-6
+RejectAfterTime = 190-238
+KeepaliveTimeout = 9-11
+MaxHandshakeAttempts = 17-21
+EOF
 }
 
 generate_awg_server_config() {
@@ -403,19 +616,8 @@ generate_awg_server_config() {
 
     local private_key
     private_key="$(cat "$DATA_DIR/awg/server_private.key")"
-
-    local header_protection_key_file="$DATA_DIR/awg/header_protection.key"
     local header_protection_key
-
-    # Этот ключ должен быть сгенерирован именно awg genkey и не должен меняться
-    # при повторном запуске: он нужен уже выданным клиентам.
-    if [[ ! -s "$header_protection_key_file" ]]; then
-        umask 077
-        awg genkey > "$header_protection_key_file"
-        chmod 600 "$header_protection_key_file"
-    fi
-
-    header_protection_key="$(<"$header_protection_key_file")"
+    header_protection_key="$(cat "$DATA_DIR/awg/header_protection.key")"
 
     {
         cat <<EOF
@@ -424,31 +626,9 @@ Address = $AWG_SERVER_ADDRESS
 ListenPort = $AWG_PORT
 PrivateKey = $private_key
 
-# AmneziaWG 3.1
-Jc = 9
-Jmin = 62
-Jmax = 176
-S1 = 34
-S2 = 144
-S3 = 26
-S4 = 26
-H1 = 1
-H2 = 2
-H3 = 3
-H4 = 4
-I2 = <b 0x6d15e477d74415a6c98fec9a817d3a740a928f86b27d8e14af659d17cf0d29906530a2dd><r 16>
-I3 = <t><rc 36><rd 4>
-I4 = <r 85>
-I5 = <t><b 0xdb4fb5d754ebec94497b9a75b5331cc34281c46ebb><r 20>
-I1 = <r 2><b 0x858000010001000000001b><rc 27><b 0x0463646e730669636c6f756403636f6d0000010001c00c00010001000003840004bd408b06>
-HeaderProtectionKey = $header_protection_key
-ContentPaddingAddition = 22-47
-RekeyAfterTime = 116-132
-RekeyTimeout = 5-6
-RejectAfterTime = 190-238
-KeepaliveTimeout = 9-11
-MaxHandshakeAttempts = 17-21
 EOF
+
+        emit_awg_obfuscation "$header_protection_key"
 
         local rule
 
@@ -460,6 +640,31 @@ EOF
             printf 'PostDown = %s\n' "$rule"
         done
 
+        # Клиентские Peer'ы
+        local client_dir name client_public client_preshared client_address
+
+        for client_dir in "$AWG_CLIENTS_DIR"/*; do
+            [[ -d "$client_dir" ]] || continue
+
+            name="$(basename "$client_dir")"
+            client_public="$client_dir/public.key"
+            client_preshared="$client_dir/preshared.key"
+            client_address="$client_dir/address"
+
+            [[ -s "$client_public" ]] || continue
+            [[ -s "$client_preshared" ]] || continue
+            [[ -s "$client_address" ]] || continue
+
+            cat <<EOF
+
+[Peer]
+# $name
+PublicKey = $(cat "$client_public")
+PresharedKey = $(cat "$client_preshared")
+AllowedIPs = $(cat "$client_address")/32
+EOF
+        done
+
     } > "$AWG_CONFIG"
 
     chmod 600 "$AWG_CONFIG"
@@ -467,47 +672,313 @@ EOF
     log "Конфигурация создана: $AWG_CONFIG"
 }
 
-backup_awg_state() {
-    local target="${1:-$PWD/awg-state-$(date +%Y%m%d-%H%M%S).tar.gz}"
 
-    [[ -f "$AWG_SETTINGS" ]] || die "Нет сохранённых настроек AWG: нечего архивировать."
-    [[ -s "$DATA_DIR/awg/server_private.key" ]] || die "Нет приватного ключа AWG: нечего архивировать."
-    [[ -s "$DATA_DIR/awg/header_protection.key" ]] || die "Нет HeaderProtectionKey: нечего архивировать."
-    [[ ! -e "$target" ]] || die "Файл резервной копии уже существует: $target"
+# ==================================================
+# AWG CLIENT MANAGEMENT
+# ==================================================
 
-    umask 077
-    tar -C "$DATA_DIR" -czf "$target" awg
-    chmod 600 "$target"
-
-    log "Состояние AWG сохранено: $target"
-    warn "Архив содержит приватные ключи. Храните его вне общего доступа."
+client_dir_for() {
+    printf '%s/%s' "$AWG_CLIENTS_DIR" "$1"
 }
 
-restore_awg_state() {
-    local archive="$1"
-    local entry
+validate_client_name() {
+    local name="$1"
 
-    [[ -n "$archive" && -f "$archive" ]] || \
-        die "Укажите существующий архив: install awg --restore /путь/к/awg-state.tar.gz"
+    [[ -n "$name" ]] || \
+        die "Укажите имя пользователя."
 
-    while IFS= read -r entry; do
-        [[ "$entry" =~ ^awg/$ || "$entry" =~ ^awg/clients/$ || \
-           "$entry" =~ ^awg/[^/]+$ || "$entry" =~ ^awg/clients/[^/]+$ ]] || \
-            die "Архив содержит недопустимый путь: $entry"
-    done < <(tar -tzf "$archive")
+    [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || \
+        die "Имя может содержать только латиницу, цифры, _ и - (до 32 символов)."
+}
 
-    for entry in awg/server.env awg/server_private.key awg/header_protection.key; do
-        tar -tzf "$archive" | grep -Fxq "$entry" || \
-            die "В архиве отсутствует обязательный файл: $entry"
+require_awg_server() {
+    command -v awg >/dev/null || \
+        die "Не найден awg. Сначала выполните: install awg"
+
+    [[ -f "$AWG_SETTINGS" ]] || \
+        die "Настройки AWG не найдены. Сначала выполните: install awg"
+
+    [[ -s "$DATA_DIR/awg/server_private.key" ]] || \
+        die "Ключи сервера не найдены. Сначала выполните: install awg"
+
+    load_awg_runtime_settings
+
+    mkdir -p "$AWG_CLIENTS_DIR"
+    chmod 700 "$AWG_CLIENTS_DIR"
+}
+
+ensure_qrencode() {
+    if ! command -v qrencode >/dev/null; then
+        log "Устанавливаем qrencode..."
+
+        apt-get update >/dev/null 2>&1 || true
+        apt-get install -y qrencode || \
+            die "Не удалось установить qrencode."
+    fi
+}
+
+resolve_awg_endpoint() {
+    if [[ -s "$AWG_ENDPOINT_FILE" ]]; then
+        AWG_ENDPOINT="$(tr -d '[:space:]' < "$AWG_ENDPOINT_FILE")"
+        return 0
+    fi
+
+    if [[ -n "${AWG_ENDPOINT:-}" ]]; then
+        printf '%s\n' "$AWG_ENDPOINT" > "$AWG_ENDPOINT_FILE"
+        chmod 600 "$AWG_ENDPOINT_FILE"
+        return 0
+    fi
+
+    local detected=""
+    local answer=""
+
+    if command -v curl >/dev/null; then
+        detected="$(
+            curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true
+        )"
+    fi
+
+    if [[ -n "$detected" ]]; then
+        echo
+        log "Похоже, публичный адрес сервера: $detected"
+        read -r -p "Адрес для клиентов [$detected]: " answer
+        AWG_ENDPOINT="${answer:-$detected}"
+    else
+        while true; do
+            read -r -p "Введите публичный IP или домен сервера: " answer
+
+            if [[ "$answer" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+                AWG_ENDPOINT="$answer"
+                break
+            fi
+
+            warn "Некорректный адрес."
+        done
+    fi
+
+    [[ "$AWG_ENDPOINT" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || \
+        die "Некорректный адрес сервера: $AWG_ENDPOINT"
+
+    printf '%s\n' "$AWG_ENDPOINT" > "$AWG_ENDPOINT_FILE"
+    chmod 600 "$AWG_ENDPOINT_FILE"
+
+    log "Адрес сервера сохранён: $AWG_ENDPOINT"
+}
+
+allocate_client_address() {
+    python3 - "$AWG_SUBNET" "$AWG_SERVER_ADDRESS" "$AWG_CLIENTS_DIR" <<'PY'
+import ipaddress
+import os
+import sys
+
+try:
+    subnet = ipaddress.ip_network(sys.argv[1], strict=False)
+    server = ipaddress.ip_interface(sys.argv[2]).ip
+except ValueError:
+    sys.exit(1)
+
+used = {server}
+
+for name in os.listdir(sys.argv[3]):
+    path = os.path.join(sys.argv[3], name, "address")
+
+    try:
+        with open(path, encoding="utf-8") as handle:
+            used.add(ipaddress.ip_address(handle.read().strip()))
+    except (OSError, ValueError):
+        continue
+
+for host in subnet.hosts():
+    if host not in used:
+        print(host)
+        sys.exit(0)
+
+sys.exit(1)
+PY
+}
+
+generate_client_config() {
+    local name="$1"
+    local dir="$2"
+    local address="$3"
+
+    local private_key
+    private_key="$(cat "$dir/private.key")"
+    local preshared_key
+    preshared_key="$(cat "$dir/preshared.key")"
+    local server_public_key
+    server_public_key="$(cat "$DATA_DIR/awg/server_public.key")"
+    local header_protection_key
+    header_protection_key="$(cat "$DATA_DIR/awg/header_protection.key")"
+
+    local dns="${AWG_SERVER_ADDRESS%%/*}"
+    local endpoint="$AWG_ENDPOINT:$AWG_PORT"
+
+    {
+        cat <<EOF
+[Interface]
+Address = $address/32
+PrivateKey = $private_key
+DNS = $dns
+
+EOF
+
+        emit_awg_obfuscation "$header_protection_key"
+
+        cat <<EOF
+
+[Peer]
+# $name
+PublicKey = $server_public_key
+PresharedKey = $preshared_key
+Endpoint = $endpoint
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+EOF
+    } > "$dir/client.conf"
+
+    chmod 600 "$dir/client.conf"
+}
+
+refresh_awg_server() {
+    configure_awg_firewall
+    generate_awg_server_config
+
+    if systemctl is-active --quiet awg-quick@awg0; then
+        systemctl restart awg-quick@awg0 || \
+            die "Не удалось перезапустить AWG с новым конфигом."
+    else
+        warn "Служба awg-quick@awg0 не запущена: конфиг обновлён, но не применён."
+    fi
+}
+
+client_conf_path() {
+    local name="$1"
+
+    validate_client_name "$name"
+
+    local dir
+    dir="$(client_dir_for "$name")"
+
+    [[ -d "$dir" ]] || die "Пользователь не найден: $name"
+    [[ -s "$dir/client.conf" ]] || die "У пользователя нет client.conf: $name"
+
+    printf '%s' "$dir/client.conf"
+}
+
+add_awg_client() {
+    local name="${1:-}"
+
+    validate_client_name "$name"
+    require_awg_server
+    resolve_awg_endpoint
+
+    local dir
+    dir="$(client_dir_for "$name")"
+
+    [[ ! -e "$dir" ]] || die "Пользователь уже существует: $name"
+
+    local address
+    address="$(allocate_client_address)" || \
+        die "В подсети $AWG_SUBNET нет свободных адресов."
+
+    log "Добавляем пользователя $name ($address)..."
+
+    umask 077
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+
+    awg genkey > "$dir/private.key"
+    awg pubkey < "$dir/private.key" > "$dir/public.key"
+    awg genpsk > "$dir/preshared.key"
+    printf '%s\n' "$address" > "$dir/address"
+
+    chmod 600 \
+        "$dir/private.key" \
+        "$dir/public.key" \
+        "$dir/preshared.key" \
+        "$dir/address"
+
+    generate_client_config "$name" "$dir" "$address"
+    refresh_awg_server
+
+    log "Пользователь $name добавлен."
+
+    echo
+    cat "$dir/client.conf"
+    echo
+
+    ensure_qrencode
+
+    log "QR-код для $name:"
+    qrencode -t ANSIUTF8 -o - < "$dir/client.conf"
+
+    echo
+    log "Ссылка awg:// для $name:"
+    show_awg_client_link "$name"
+}
+
+delete_awg_client() {
+    local name="${1:-}"
+
+    validate_client_name "$name"
+    require_awg_server
+
+    local dir
+    dir="$(client_dir_for "$name")"
+
+    [[ -d "$dir" ]] || die "Пользователь не найден: $name"
+
+    log "Удаляем пользователя $name..."
+
+    rm -rf -- "$dir"
+    refresh_awg_server
+
+    log "Пользователь $name удалён."
+}
+
+list_awg_clients() {
+    load_awg_runtime_settings
+
+    local dir name address found=0
+
+    printf '%-20s %-15s %s\n' "ИМЯ" "АДРЕС" "КОНФИГ"
+
+    for dir in "$AWG_CLIENTS_DIR"/*; do
+        [[ -d "$dir" ]] || continue
+
+        name="$(basename "$dir")"
+        address="$(cat "$dir/address" 2>/dev/null || printf '?')"
+
+        printf '%-20s %-15s %s\n' "$name" "$address" "$dir/client.conf"
+        found=1
     done
 
-    tar -xzf "$archive" -C "$DATA_DIR" --no-same-owner --no-same-permissions
-    chmod 700 "$DATA_DIR/awg" "$DATA_DIR/awg/clients" 2>/dev/null || true
-    chmod 600 "$DATA_DIR/awg/server.env" \
-        "$DATA_DIR/awg/server_private.key" \
-        "$DATA_DIR/awg/header_protection.key"
+    if [[ "$found" -eq 0 ]]; then
+        log "Пользователей пока нет."
+    fi
+}
 
-    log "Состояние AWG восстановлено из: $archive"
+show_awg_client_qr() {
+    local name="${1:-}"
+
+    local conf
+    conf="$(client_conf_path "$name")"
+
+    ensure_qrencode
+    qrencode -t ANSIUTF8 -o - < "$conf"
+}
+
+show_awg_client_link() {
+    local name="${1:-}"
+
+    local conf
+    conf="$(client_conf_path "$name")"
+
+    local encoded
+    encoded="$(base64 -w0 < "$conf" | tr '+/' '-_' | tr -d '=')"
+
+    printf 'awg://%s\n' "$encoded"
 }
 
 
@@ -517,16 +988,11 @@ restore_awg_state() {
 
 
 install_awg() {
-    local os_id
-
     log "Начинаем установку AmneziaWG 3.1"
 
-    os_id="$(
-        . /etc/os-release
-        printf '%s' "$ID"
-    )"
+    source /etc/os-release
 
-    [[ "$os_id" == "ubuntu" ]] || \
+    [[ "$ID" == "ubuntu" ]] || \
         die "Поддерживается только Ubuntu."
 
     install_awg_dependencies
@@ -573,10 +1039,6 @@ install_awg() {
     # Получаем настройки
     configure_awg_settings
 
-    # До изменения сети проверяем, что выбранные значения не пересекаются с уже занятыми.
-    check_awg_port_conflict
-    check_awg_subnet_conflict
-
     # Настраиваем маршрутизацию
     configure_ip_forwarding
     configure_awg_firewall
@@ -594,12 +1056,7 @@ install_awg() {
     # Запускаем VPN
     log "Запускаем AWG..."
 
-    systemctl enable awg-quick@awg0 || \
-        die "Не удалось включить AWG в автозапуск."
-
-    # restart нужен и при повторном запуске: enable --now не перечитывает
-    # изменённый конфиг, если unit уже имеет состояние active.
-    systemctl restart awg-quick@awg0 || \
+    systemctl enable --now awg-quick@awg0 || \
         die "Не удалось запустить AWG."
 
     # Проверяем интерфейс
@@ -632,21 +1089,35 @@ install_xray() {
     # Настройка VLESS + XHTTP + TLS
     # Настройка Nginx
     # Настройка сертификатов
+    #
+    # TODO (фильтрация): Xray работает в userspace и не проходит через
+    # FORWARD/PostUp AWG, поэтому DNS-блоклист этого модуля на него
+    # не действует. Для Xray нужны routing-правила blackhole по тем же
+    # доменам (а позже — и по IP) в его собственном конфиге.
 
     warn "Установка Xray пока не реализована."
 }
 
 install_dns() {
+    log "Начинаем установку DNS-фильтра"
+
     install_dns_dependencies
+    load_awg_runtime_settings
+    import_domain_list
+    generate_dns_blocklist
+    configure_dnsmasq
+    configure_dns_redirect
 
-    log "Начинаем настройку DNS-фильтрации"
+    log "======================================"
+    log "DNS-фильтр успешно настроен!"
+    log "Слушатель: ${AWG_SERVER_ADDRESS%%/*}:53 (интерфейс awg0)"
+    log "Доменов в блоклисте: $(wc -l < "$DNS_DOMAINS_FILE" | tr -d '[:space:]')"
+    log "Список: $DNS_DOMAINS_FILE"
+    log "Конфиг: $DNSMASQ_BLOCKLIST_CONFIG"
+    log "======================================"
 
-    # TODO:
-    # Настройка dnsmasq
-    # Создание списков
-    # Настройка DNS для AWG и Xray
-
-    warn "DNS пока не настроен."
+    warn "Блокируются только домены через DNS. Запросы по IP, DoH и DoT пока не фильтруются."
+    warn "Трафик Xray этим модулем не фильтруется: нужны blackhole-правила в конфиге Xray (TODO)."
 }
 
 install_all() {
@@ -662,26 +1133,16 @@ install_all() {
 main() {
     check_root
     check_os
+    init_directories
 
     local command="${1:-help}"
     local component="${2:-}"
-    local option="${3:-}"
-    local option_value="${4:-}"
-
-    # help обязан быть полностью read-only: не создавать серверные каталоги.
-    [[ "$command" == "help" ]] || init_directories
+    local argument="${3:-}"
 
     case "$command" in
         install)
             case "$component" in
-                awg)
-                    if [[ "$option" == "--restore" ]]; then
-                        restore_awg_state "$option_value"
-                    elif [[ -n "$option" ]]; then
-                        die "Использование: install awg [--restore /путь/к/awg-state.tar.gz]"
-                    fi
-                    install_awg
-                    ;;
+                awg)  install_awg ;;
                 xray) install_xray ;;
                 dns)  install_dns ;;
                 all)  install_all ;;
@@ -689,10 +1150,14 @@ main() {
             esac
             ;;
 
-        backup)
+        user|users)
             case "$component" in
-                awg) backup_awg_state "$option" ;;
-                *)   die "Использование: backup awg [путь/к/файлу.tar.gz]" ;;
+                list|ls)          list_awg_clients ;;
+                add)              add_awg_client "$argument" ;;
+                del|delete|rm)    delete_awg_client "$argument" ;;
+                qr)               show_awg_client_qr "$argument" ;;
+                link)             show_awg_client_link "$argument" ;;
+                *)                die "Использование: user {list|add|del|qr|link} [имя]" ;;
             esac
             ;;
 
@@ -700,11 +1165,19 @@ main() {
             echo "VPN Manager v$VERSION"
             echo
             echo "Команды:"
-            echo "  install awg [--restore /путь/к/awg-state.tar.gz]"
+            echo "  install awg"
             echo "  install xray"
-            echo "  install dns"
+            echo "  install dns     DNS-блоклист по доменам (dnsmasq)"
             echo "  install all"
-            echo "  backup awg [путь/к/файлу.tar.gz]"
+            echo
+            echo "Пользователи AWG:"
+            echo "  user list                 список пользователей"
+            echo "  user add <имя>            добавить (конфиг + QR + ссылка)"
+            echo "  user del <имя>            удалить"
+            echo "  user qr <имя>             показать QR-код"
+            echo "  user link <имя>           показать awg:// ссылку"
+            echo
+            echo "Список доменов по умолчанию: $DNS_LIST_SOURCE"
             ;;
 
         *)
