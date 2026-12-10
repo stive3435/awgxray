@@ -445,6 +445,14 @@ bogus-priv
 cache-size=1000
 EOF
 
+    # systemd-resolved отдаёт свой stub на 127.0.0.53, но dnsmasq
+    # обращается к нему с адреса awg0 и получает REFUSED. Берём реальные
+    # upstream-серверы из его служебного resolv.conf.
+    if [[ -f /run/systemd/resolve/resolv.conf ]]; then
+        printf 'resolv-file=/run/systemd/resolve/resolv.conf\n' \
+            >> "$DNSMASQ_MAIN_CONFIG"
+    fi
+
     chmod 644 "$DNSMASQ_MAIN_CONFIG"
 
     dnsmasq --test || \
@@ -975,10 +983,90 @@ show_awg_client_link() {
     local conf
     conf="$(client_conf_path "$name")"
 
-    local encoded
-    encoded="$(base64 -w0 < "$conf" | tr '+/' '-_' | tr -d '=')"
+    python3 - "$conf" <<'PY'
+import sys
+import urllib.parse
 
-    printf 'awg://%s\n' "$encoded"
+param_names = {
+    "privatekey": "private_key",
+    "address": "local_address",
+    "mtu": "mtu",
+    "publickey": "public_key",
+    "presharedkey": "pre_shared_key",
+    "persistentkeepalive": "persistent_keepalive_interval",
+    "jc": "jc",
+    "jmin": "jmin",
+    "jmax": "jmax",
+    "s1": "s1",
+    "s2": "s2",
+    "s3": "s3",
+    "s4": "s4",
+    "h1": "h1",
+    "h2": "h2",
+    "h3": "h3",
+    "h4": "h4",
+    "i1": "i1",
+    "i2": "i2",
+    "i3": "i3",
+    "i4": "i4",
+    "i5": "i5",
+    "headerprotectionkey": "header_protection_key",
+    "contentpaddingaddition": "content_padding_addition",
+    "rekeyaftertime": "rekey_after_time",
+    "rekeytimeout": "rekey_timeout",
+    "rejectaftertime": "reject_after_time",
+    "keepalivetimeout": "keepalive_timeout",
+    "maxhandshakeattempts": "max_handshake_attempts",
+    "randomtrailers": "random_trailers",
+    "disablecookies": "disable_cookies",
+}
+
+boolean_params = {"random_trailers", "disable_cookies"}
+params = []
+endpoint = None
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    for line in handle:
+        line = line.split("#", 1)[0].strip()
+
+        if not line or "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        key = key.strip().lower()
+        value = value.strip()
+
+        if key == "endpoint":
+            endpoint = value
+        elif key in param_names:
+            target = param_names[key]
+
+            if target in boolean_params:
+                value = "true" if value.lower() in {"1", "on", "true", "yes"} else "false"
+
+            params.append((target, value))
+
+if not endpoint:
+    sys.exit("В конфиге нет Endpoint.")
+
+host, _, port = endpoint.rpartition(":")
+host = host.strip("[]")
+
+if not host or not port.isdigit():
+    sys.exit("Не удалось разобрать Endpoint.")
+
+if ":" in host:
+    host = f"[{host}]"
+
+params.append(("enable_amnezia", "true"))
+
+query = "&".join(
+    f"{urllib.parse.quote(key, safe='')}={urllib.parse.quote(value, safe='')}"
+    for key, value in params
+)
+
+print(f"awg://{host}:{port}?{query}")
+PY
 }
 
 
