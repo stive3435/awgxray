@@ -14,6 +14,7 @@ BACKUP_DIR="$DATA_DIR/backups"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DNS_LIST_SOURCE="$SCRIPT_DIR/blocked-domains.conf"
+DNS_LIST_URL="https://github.com/lib4u/amnezia-tunneling-ru/releases/download/latest/amnezia.json"
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -114,7 +115,7 @@ install_dns_dependencies() {
 
     # На Ubuntu сервис dnsmasq может не подняться из-за systemd-resolved.
     # Это не ошибка установки: конфигурацию и запуск настраиваем ниже.
-    apt-get install -y dnsmasq || \
+    apt-get install -y curl dnsmasq python3 || \
         warn "Пакет dnsmasq сообщил об ошибке запуска, продолжаем настройку."
 
     command -v dnsmasq >/dev/null || \
@@ -358,6 +359,59 @@ load_awg_runtime_settings() {
 
         warn "Настройки AWG не найдены, используем значения по умолчанию."
     fi
+}
+
+download_domain_list() {
+    local output="$1"
+    local json_file domains_file
+
+    mkdir -p "$DATA_DIR/dns"
+    chmod 700 "$DATA_DIR/dns"
+
+    json_file="$(mktemp "$DATA_DIR/dns/amnezia.XXXXXX.json")"
+    domains_file="$(mktemp "$DATA_DIR/dns/amnezia.XXXXXX.txt")"
+
+    log "Скачиваем список доменов: $DNS_LIST_URL"
+
+    if ! curl -fLsS --retry 2 --connect-timeout 10 \
+        -o "$json_file" "$DNS_LIST_URL"; then
+        rm -f "$json_file" "$domains_file"
+        return 1
+    fi
+
+    if ! python3 - "$json_file" > "$domains_file" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    entries = json.load(handle)
+
+domains = set()
+
+for entry in entries:
+    hostname = str(entry.get("hostname", "")).strip().lower()
+
+    if not hostname or hostname.endswith(".arpa") or "." not in hostname:
+        continue
+
+    domains.add(hostname)
+
+for domain in sorted(domains):
+    print(domain)
+PY
+    then
+        rm -f "$json_file" "$domains_file"
+        return 1
+    fi
+
+    rm -f "$json_file"
+
+    if [[ ! -s "$domains_file" ]]; then
+        rm -f "$domains_file"
+        return 1
+    fi
+
+    mv "$domains_file" "$output"
 }
 
 import_domain_list() {
@@ -1191,7 +1245,14 @@ install_dns() {
 
     install_dns_dependencies
     load_awg_runtime_settings
-    import_domain_list
+
+    if download_domain_list "$DATA_DIR/dns/amnezia-domains.txt"; then
+        import_domain_list "$DATA_DIR/dns/amnezia-domains.txt"
+    else
+        warn "Не удалось скачать свежий список, используем локальный: $DNS_LIST_SOURCE"
+        import_domain_list
+    fi
+
     generate_dns_blocklist
     configure_dnsmasq
     configure_dns_redirect
@@ -1206,6 +1267,29 @@ install_dns() {
 
     warn "Блокируются только домены через DNS. Запросы по IP, DoH и DoT пока не фильтруются."
     warn "Трафик Xray этим модулем не фильтруется: нужны blackhole-правила в конфиге Xray (TODO)."
+}
+
+update_dns_blocklist() {
+    command -v dnsmasq >/dev/null || \
+        die "DNS-фильтр не установлен. Сначала выполните: install dns"
+
+    log "Обновляем DNS-блоклист"
+
+    download_domain_list "$DATA_DIR/dns/amnezia-domains.txt" || \
+        die "Не удалось скачать список доменов: $DNS_LIST_URL"
+
+    import_domain_list "$DATA_DIR/dns/amnezia-domains.txt"
+    generate_dns_blocklist
+
+    if systemctl is-active --quiet dnsmasq; then
+        systemctl restart dnsmasq || \
+            die "Не удалось перезапустить dnsmasq."
+        log "dnsmasq перезапущен."
+    else
+        warn "dnsmasq не запущен. Выполните: install dns"
+    fi
+
+    log "Доменов в блоклисте: $(wc -l < "$DNS_DOMAINS_FILE" | tr -d '[:space:]')"
 }
 
 install_all() {
@@ -1249,6 +1333,13 @@ main() {
             esac
             ;;
 
+        dns)
+            case "$component" in
+                update)           update_dns_blocklist ;;
+                *)                die "Использование: dns update" ;;
+            esac
+            ;;
+
         help)
             echo "VPN Manager v$VERSION"
             echo
@@ -1257,6 +1348,9 @@ main() {
             echo "  install xray"
             echo "  install dns     DNS-блоклист по доменам (dnsmasq)"
             echo "  install all"
+            echo
+            echo "DNS:"
+            echo "  dns update                обновить блоклист из GitHub"
             echo
             echo "Пользователи AWG:"
             echo "  user list                 список пользователей"
